@@ -1,4 +1,3 @@
-import Charts
 import CoreData
 import LoopKitUI
 import SwiftUI
@@ -25,12 +24,30 @@ extension Treatments {
         @State private var pushed: Bool = false
         @State private var debounce: DispatchWorkItem?
         @State private var showFatProteinOrderBanner = false
+        // BRIAN_UI_TREATMENTS_CUSTOMIZATION
+        // Collapsed by default so Time, notes, meal toggles, reminders, and external insulin stay one tap away.
+        @State private var showTreatmentOptions = false
+        /// True once Brian edits the bolus field. Stops the live recommendation from overwriting that override.
+        @State private var bolusManuallyEdited = false
+        /// Set while copying the recommendation into the bolus field so that write is not treated as a manual edit.
+        @State private var isStagingRecommendation = false
 
         /// Check whether the on-screen keyboard is currently up.
         @State private var isKeyboardVisible = false
 
         /// Que scroll target
         @State private var pendingScrollTarget: FocusedField?
+
+        /// Press-and-hold delivery. Nothing is sent until the hold finishes.
+        private let holdDuration: TimeInterval = 1.5
+        @State private var isHolding = false
+        @State private var holdFinished = false
+        @State private var holdRejected = false
+        @State private var holdProgress: CGFloat = 0
+        @State private var holdButtonWidth: CGFloat = 0
+        @State private var holdTask: Task<Void, Never>?
+        /// Latches once a hold has already called Trio's enact path, so a second hold cannot start it again.
+        @State private var deliveryRequested = false
 
         private enum Config {
             static let dividerHeight: CGFloat = 2
@@ -79,12 +96,25 @@ extension Treatments {
             debounce = DispatchWorkItem { [self] in
                 Task {
                     await state.updateForecasts()
-                    state.insulinCalculated = await state.calculateInsulin()
+                    let calculated = await state.calculateInsulin()
+                    state.insulinCalculated = calculated
+                    stageRecommendedBolus(calculated)
                 }
             }
             if let debounce = debounce {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: debounce)
             }
+        }
+
+        /// Stages Trio's unchanged recommendation into the bolus field once carbs are entered.
+        /// Clearing carbs removes a staged dose. A manual bolus edit is left alone until Brian
+        /// taps the recommendation again.
+        private func stageRecommendedBolus(_ recommendation: Decimal) {
+            guard !bolusManuallyEdited else { return }
+            let staged: Decimal = state.carbs > 0 ? recommendation : 0
+            guard state.amount != staged else { return }
+            isStagingRecommendation = true
+            state.amount = staged
         }
 
         @ViewBuilder private func proteinAndFat() -> some View {
@@ -282,11 +312,14 @@ extension Treatments {
             // Fat and Protein share a single row, which is tagged with `.fat`.
             let targetID: FocusedField = (field == .protein) ? .fat : field
 
+            // Carbs stays at the top so the recommendation directly under it remains on screen.
+            let anchor: UnitPoint = targetID == .carbs ? .top : .center
+
             if isKeyboardVisible {
                 // The keyboard is already on screen (e.g. the user is tabbing between fields with the
                 // arrow buttons) - there's no animation to wait for, so scroll right away.
                 withAnimation {
-                    proxy.scrollTo(targetID, anchor: .center)
+                    proxy.scrollTo(targetID, anchor: anchor)
                 }
             } else {
                 // Queue the target
@@ -306,13 +339,81 @@ extension Treatments {
             guard currentTarget == target else { return }
 
             let duration = (notification.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+            let anchor: UnitPoint = target == .carbs ? .top : .center
             withAnimation(.easeInOut(duration: duration)) {
-                proxy.scrollTo(target, anchor: .center)
+                proxy.scrollTo(target, anchor: anchor)
             }
         }
 
-        /// Own view for Reduced Bolus / Super Bolus toggles, the recommendation readout and the Bolus field
-        @ViewBuilder private var bolusSection: some View {
+        /// Live recommendation, directly under Carbs. Tapping it copies Trio's amount and resumes auto-staging.
+        @ViewBuilder private var recommendationRow: some View {
+            HStack {
+                HStack {
+                    Text("Recommendation")
+                    Button(action: {
+                        state.showInfo.toggle()
+                    }, label: {
+                        Image(systemName: "info.circle")
+                    })
+                        .foregroundStyle(.blue)
+                        .buttonStyle(PlainButtonStyle())
+                        .accessibilityLabel(Text("About the recommendation"))
+                }
+                Spacer()
+                Button {
+                    bolusManuallyEdited = false
+                    isStagingRecommendation = true
+                    state.amount = state.insulinCalculated
+                } label: {
+                    HStack {
+                        Text(state.insulinCalculated.formatted(.insulin))
+
+                        Text(
+                            String(
+                                localized:
+                                " U",
+                                comment: "Unit in number of units delivered (keep the space character!)"
+                            )
+                        ).foregroundColor(.secondary)
+                    }
+                }
+                .disabled(state.insulinCalculated == 0 || state.amount == state.insulinCalculated)
+                .buttonStyle(.bordered).padding(.trailing, -10)
+                .accessibilityLabel(Text(
+                    "Use recommended bolus, "
+                        + state.insulinCalculated.formatted(.insulin)
+                        + " " + String(localized: "units", comment: "Insulin units, spoken")
+                ))
+                .accessibilityHint(Text("Copies the recommended amount into the bolus field"))
+            }
+        }
+
+        @ViewBuilder private var bolusAmountRow: some View {
+            HStack {
+                Text("Bolus")
+                Spacer()
+                TextFieldWithToolBar(
+                    text: $state.amount,
+                    placeholder: "0",
+                    textColor: colorScheme == .dark ? .white : .blue,
+                    maxLength: 5,
+                    numberFormatter: formatter,
+                    showArrows: true,
+                    previousTextField: { focusedField = previousField(from: .bolus) },
+                    nextTextField: { focusedField = nextField(from: .bolus) },
+                    unitsText: String(localized: "U", comment: "Units for bolus amount")
+                ).focused($focusedField, equals: .bolus)
+                    .onChange(of: state.amount) {
+                        Task {
+                            await state.updateForecasts()
+                        }
+                    }
+            }
+            .id(FocusedField.bolus)
+        }
+
+        /// Reduced Bolus / Super Bolus. Same calculation triggers as the stock screen.
+        @ViewBuilder private var mealAdjustmentToggles: some View {
             if state.fattyMeals || state.sweetMeals {
                 HStack(spacing: 10) {
                     if state.fattyMeals {
@@ -347,76 +448,6 @@ extension Treatments {
                     }
                 }
             }
-
-            HStack {
-                HStack {
-                    Text("Recommendation")
-                    Button(action: {
-                        state.showInfo.toggle()
-                    }, label: {
-                        Image(systemName: "info.circle")
-                    })
-                        .foregroundStyle(.blue)
-                        .buttonStyle(PlainButtonStyle())
-                        .accessibilityLabel(Text("About the recommendation"))
-                }
-                Spacer()
-                Button {
-                    state.amount = state.insulinCalculated
-                } label: {
-                    HStack {
-                        Text(state.insulinCalculated.formatted(.insulin))
-
-                        Text(
-                            String(
-                                localized:
-                                " U",
-                                comment: "Unit in number of units delivered (keep the space character!)"
-                            )
-                        ).foregroundColor(.secondary)
-                    }
-                }
-                .disabled(state.insulinCalculated == 0 || state.amount == state.insulinCalculated)
-                .buttonStyle(.bordered).padding(.trailing, -10)
-                .accessibilityLabel(Text(
-                    "Use recommended bolus, "
-                        + state.insulinCalculated.formatted(.insulin)
-                        + " " + String(localized: "units", comment: "Insulin units, spoken")
-                ))
-                .accessibilityHint(Text("Copies the recommended amount into the bolus field"))
-            }
-
-            HStack {
-                Text("Bolus")
-                Spacer()
-                TextFieldWithToolBar(
-                    text: $state.amount,
-                    placeholder: "0",
-                    textColor: colorScheme == .dark ? .white : .blue,
-                    maxLength: 5,
-                    numberFormatter: formatter,
-                    showArrows: true,
-                    previousTextField: { focusedField = previousField(from: .bolus) },
-                    nextTextField: { focusedField = nextField(from: .bolus) },
-                    unitsText: String(localized: "U", comment: "Units for bolus amount")
-                ).focused($focusedField, equals: .bolus)
-                    .onChange(of: state.amount) {
-                        Task {
-                            await state.updateForecasts()
-                        }
-                    }
-            }
-            .id(FocusedField.bolus)
-
-            if state.mealTimeReminderEnabled {
-                mealTimeReminderRow()
-            }
-
-            HStack {
-                Text("External Insulin")
-                Spacer()
-                Toggle("", isOn: $state.externalInsulin).toggleStyle(CheckboxToggleStyle())
-            }
         }
 
         var body: some View {
@@ -425,13 +456,12 @@ extension Treatments {
                     ScrollViewReader { proxy in
                         List {
                             Section {
-                                ForecastChart(state: state)
-                                    .padding(.vertical)
-                            }.listRowBackground(Color.chart)
-
-                            Section {
                                 carbsTextField()
                                     .id(FocusedField.carbs)
+
+                                recommendationRow
+
+                                bolusAmountRow
 
                                 if state.useFPUconversion {
                                     proteinAndFat()
@@ -456,63 +486,66 @@ extension Treatments {
                                     }
                                 }
 
-                                // Time
-                                HStack {
-                                    // Semi-hacky workaround to make sure the List renders the horizontal divider properly between the `Time` and `Note` rows within the Section
+                                DisclosureGroup("Options", isExpanded: $showTreatmentOptions) {
+                                    // Time defaults to Now; expand only when backdating is needed.
                                     HStack {
-                                        Text("")
-                                        Image(systemName: "clock").padding(.leading, -7)
-                                    }
+                                        Image(systemName: "clock")
+                                        Spacer()
+                                        if !pushed {
+                                            Button {
+                                                pushed = true
+                                            } label: { Text("Now") }.buttonStyle(.borderless).foregroundColor(.secondary)
+                                                .padding(.trailing, 5)
+                                        } else {
+                                            Button { state.date = state.date.addingTimeInterval(-15.minutes.timeInterval) }
+                                            label: { Image(systemName: "minus.circle") }.tint(.blue).buttonStyle(.borderless)
+                                                .accessibilityLabel(Text("15 minutes earlier"))
 
-                                    Spacer()
-                                    if !pushed {
-                                        Button {
-                                            pushed = true
-                                        } label: { Text("Now") }.buttonStyle(.borderless).foregroundColor(.secondary)
-                                            .padding(.trailing, 5)
-                                    } else {
-                                        Button { state.date = state.date.addingTimeInterval(-15.minutes.timeInterval) }
-                                        label: { Image(systemName: "minus.circle") }.tint(.blue).buttonStyle(.borderless)
-                                            .accessibilityLabel(Text("15 minutes earlier"))
-
-                                        DatePicker(
-                                            "Time",
-                                            selection: $state.date,
-                                            displayedComponents: [.hourAndMinute]
-                                        ).controlSize(.mini)
-                                            .labelsHidden()
-                                            .onChange(of: state.date) { _, _ in
-                                                // Trigger simulation when date changes to update forecasts for backdated carbs
-                                                Task {
-                                                    // `updateForecasts()` does update the `simulatedDetermination` of type `Determination?` var on the main thread, so I can use this to pass its cob value into the bolus calc manager
-                                                    await state.updateForecasts()
-                                                    state.insulinCalculated = await state.calculateInsulin()
+                                            DatePicker(
+                                                "Time",
+                                                selection: $state.date,
+                                                displayedComponents: [.hourAndMinute]
+                                            ).controlSize(.mini)
+                                                .labelsHidden()
+                                                .onChange(of: state.date) { _, _ in
+                                                    // Backdated carbs need a new forecast before the bolus recommendation updates.
+                                                    // `updateForecasts()` publishes `simulatedDetermination` on the main thread
+                                                    // so its COB can feed the bolus calculator.
+                                                    Task {
+                                                        await state.updateForecasts()
+                                                        state.insulinCalculated = await state.calculateInsulin()
+                                                    }
                                                 }
+                                            Button {
+                                                state.date = state.date.addingTimeInterval(15.minutes.timeInterval)
                                             }
-                                        Button {
-                                            state.date = state.date.addingTimeInterval(15.minutes.timeInterval)
+                                            label: { Image(systemName: "plus.circle") }.tint(.blue).buttonStyle(.borderless)
+                                                .accessibilityLabel(Text("15 minutes later"))
                                         }
-                                        label: { Image(systemName: "plus.circle") }.tint(.blue).buttonStyle(.borderless)
-                                            .accessibilityLabel(Text("15 minutes later"))
+                                    }
+
+                                    HStack {
+                                        Image(systemName: "square.and.pencil")
+                                        TextFieldWithToolBarString(
+                                            text: $state.note,
+                                            placeholder: String(localized: "Note..."),
+                                            maxLength: 25
+                                        )
+                                    }
+
+                                    mealAdjustmentToggles
+
+                                    if state.mealTimeReminderEnabled {
+                                        mealTimeReminderRow()
+                                    }
+
+                                    HStack {
+                                        Text("External Insulin")
+                                        Spacer()
+                                        Toggle("", isOn: $state.externalInsulin).toggleStyle(CheckboxToggleStyle())
                                     }
                                 }
-
-                                // Notes
-                                HStack {
-                                    Image(systemName: "square.and.pencil")
-                                    TextFieldWithToolBarString(
-                                        text: $state.note,
-                                        placeholder: String(localized: "Note..."),
-                                        maxLength: 25
-                                    )
-                                }
                             }.listRowBackground(Color.chart)
-
-                            Section {
-                                bolusSection
-                            }.listRowBackground(Color.chart)
-
-                            treatmentButton
                         }
                         .listSectionSpacing(sectionSpacing)
                         // iOS's default on iPhone; iPhone Duo defaults to 0, which put the first row under the sheet's bar
@@ -545,6 +578,9 @@ extension Treatments {
             }
             .padding(.top)
             .ignoresSafeArea(edges: .top)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                holdToDeliverBar
+            }
             .scrollContentBackground(.hidden).background(appState.trioBackgroundColor(for: colorScheme))
             .blur(radius: state.showInfo ? 3 : 0)
             .navigationTitle("Treatments")
@@ -570,6 +606,24 @@ extension Treatments {
                     }
                 }
             })
+            .onChange(of: state.insulinCalculated) { _, newValue in
+                stageRecommendedBolus(newValue)
+            }
+            .onChange(of: state.carbs) { _, newValue in
+                if newValue <= 0 {
+                    stageRecommendedBolus(state.insulinCalculated)
+                }
+            }
+            .onChange(of: state.amount) { _, newValue in
+                if isStagingRecommendation {
+                    isStagingRecommendation = false
+                } else {
+                    bolusManuallyEdited = newValue != state.insulinCalculated
+                }
+                if isHolding, !canHoldToDeliver {
+                    cancelHold()
+                }
+            }
             .onAppear {
                 configureView {
                     state.isActive = true
@@ -580,9 +634,17 @@ extension Treatments {
                     if PropertyPersistentFlags.shared.hasSeenFatProteinOrderChange != true {
                         showFatProteinOrderBanner = true
                     }
+
+                    // Open ready for carb entry, after the sheet transition, when autofocus is on.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        if autofocus {
+                            focusedField = .carbs
+                        }
+                    }
                 }
             }
             .onDisappear {
+                cancelHold()
                 state.isActive = false
                 state.addButtonPressed = false
 
@@ -641,66 +703,195 @@ extension Treatments {
             return (shouldConfirm, warningMessage, warningColor)
         }
 
-        var treatmentButton: some View {
-            let shouldDisplayBolusProgress = bolusInProgressForEntry
-
-            var treatmentButtonBackground = Color(.systemBlue)
-            if limitExceeded {
-                treatmentButtonBackground = Color(.systemRed)
-            } else if disableTaskButton {
-                treatmentButtonBackground = Color(.systemGray)
-            }
-
-            return Section {
-                if shouldDisplayBolusProgress {
-                    bolusInProgressView
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                } else {
-                    Button {
-                        if bolusWarning.shouldConfirm {
-                            showConfirmDialogForBolusing = true
-                        } else {
-                            state.invokeTreatmentsTask()
-                        }
-                    } label: {
-                        HStack {
-                            taskButtonLabel
-                        }
-                        .font(.headline)
-                        .foregroundStyle(Color.white)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .frame(height: 35)
+        /// Pinned above the keyboard. A completed hold uses Trio's normal enact path, including
+        /// the low-glucose confirmation and Face ID inside `invokeTreatmentsTask()`.
+        private var holdToDeliverBar: some View {
+            VStack(spacing: 0) {
+                Divider()
+                VStack(spacing: 8) {
+                    if !bolusWarning.warningMessage.isEmpty {
+                        Text(bolusWarning.warningMessage)
+                            .font(.subheadline)
+                            .foregroundColor(bolusWarning.color)
+                            .frame(maxWidth: .infinity, alignment: .center)
                     }
-                    .disabled(disableTaskButton)
-                    .listRowBackground(treatmentButtonBackground)
-                    .shadow(radius: 3)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .glassActionSheet(
-                        Text(bolusWarning.warningMessage + " Bolus \(state.amount.formatted(.insulin)) U?"),
-                        isPresented: $showConfirmDialogForBolusing,
-                        actions: [
-                            GlassSheetAction(
-                                verbatim: bolusWarning.warningMessage
-                                    .isEmpty ? String(localized: "Enact Bolus") :
-                                    String(localized: "Ignore Warning and Enact Bolus"),
-                                role: bolusWarning.warningMessage.isEmpty ? nil : .destructive
-                            ) {
-                                state.invokeTreatmentsTask()
-                            }
-                        ]
-                    )
+
+                    if bolusInProgressForEntry {
+                        bolusInProgressView
+                    } else {
+                        holdToDeliverButton
+                    }
                 }
-            } header: {
-                if !bolusWarning.warningMessage.isEmpty {
-                    Text(bolusWarning.warningMessage)
-                        .textCase(nil)
-                        .font(.subheadline)
-                        .foregroundColor(bolusWarning.color)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, -22)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+            }
+            .background {
+                appState.trioBackgroundColor(for: colorScheme)
+                    .ignoresSafeArea(edges: .bottom)
+            }
+            .glassActionSheet(
+                Text(bolusWarning.warningMessage + " Bolus \(state.amount.formatted(.insulin)) U?"),
+                isPresented: $showConfirmDialogForBolusing,
+                actions: [
+                    GlassSheetAction(
+                        verbatim: bolusWarning.warningMessage
+                            .isEmpty ? String(localized: "Enact Bolus") :
+                            String(localized: "Ignore Warning and Enact Bolus"),
+                        role: bolusWarning.warningMessage.isEmpty ? nil : .destructive
+                    ) {
+                        deliveryRequested = true
+                        state.invokeTreatmentsTask()
+                    }
+                ]
+            )
+        }
+
+        private var holdToDeliverButton: some View {
+            holdButtonTitle
+                .font(.headline)
+                .foregroundStyle(Color.white)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity)
+                .frame(height: 52)
+                .background(holdButtonColor)
+                .overlay(alignment: .leading) {
+                    GeometryReader { geo in
+                        Rectangle()
+                            .fill(Color.white.opacity(canHoldToDeliver ? 0.32 : 0))
+                            .frame(width: max(0, geo.size.width * holdProgress))
+                    }
+                    .allowsHitTesting(false)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: Color.black.opacity(canHoldToDeliver ? 0.18 : 0), radius: 3, y: 1)
+                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear
+                            .onAppear { holdButtonWidth = proxy.size.width }
+                            .onChange(of: proxy.size.width) { _, newValue in
+                                holdButtonWidth = newValue
+                            }
+                    }
+                }
+                .gesture(holdGesture)
+                .allowsHitTesting(canHoldToDeliver)
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel(holdButtonTitle)
+                .accessibilityHint(Text("Press and hold for one and a half seconds"))
+                .accessibilityAction(named: Text("Confirm treatment")) {
+                    guard canHoldToDeliver else { return }
+                    enactHeldTreatment()
+                }
+        }
+
+        private var holdGesture: some Gesture {
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .onChanged { value in
+                    guard !holdRejected else { return }
+                    guard canHoldToDeliver else {
+                        cancelHold()
+                        return
+                    }
+                    let outsideVertical = value.location.y < -8 || value.location.y > 60
+                    let outsideHorizontal = value.location.x < -8 ||
+                        (holdButtonWidth > 0 && value.location.x > holdButtonWidth + 8)
+                    if outsideVertical || outsideHorizontal {
+                        holdRejected = true
+                        cancelHold()
+                        return
+                    }
+                    if !isHolding, !holdFinished {
+                        beginHold()
+                    }
+                }
+                .onEnded { _ in
+                    holdRejected = false
+                    if holdFinished {
+                        holdFinished = false
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            holdProgress = 0
+                        }
+                    } else {
+                        cancelHold()
+                    }
+                }
+        }
+
+        private func beginHold() {
+            guard canHoldToDeliver, !isHolding else { return }
+            isHolding = true
+            holdFinished = false
+            holdProgress = 0
+
+            let startHaptic = UIImpactFeedbackGenerator(style: .light)
+            startHaptic.prepare()
+            startHaptic.impactOccurred(intensity: 0.55)
+            let midpointHaptic = UIImpactFeedbackGenerator(style: .light)
+            midpointHaptic.prepare()
+
+            holdTask?.cancel()
+            holdTask = Task { @MainActor in
+                let start = Date()
+                var didMidpointTick = false
+                while !Task.isCancelled, isHolding {
+                    let elapsed = Date().timeIntervalSince(start)
+                    holdProgress = CGFloat(min(1, elapsed / holdDuration))
+                    if !didMidpointTick, elapsed >= holdDuration * 0.5 {
+                        didMidpointTick = true
+                        midpointHaptic.impactOccurred(intensity: 0.4)
+                    }
+                    if elapsed >= holdDuration {
+                        completeHold()
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 16_000_000)
                 }
             }
+        }
+
+        private func completeHold() {
+            guard isHolding else { return }
+            isHolding = false
+            holdFinished = true
+            holdProgress = 1
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            enactHeldTreatment()
+        }
+
+        private func cancelHold() {
+            let wasHolding = isHolding
+            isHolding = false
+            holdTask?.cancel()
+            holdTask = nil
+            guard wasHolding || holdProgress > 0 else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                holdProgress = 0
+            }
+        }
+
+        /// Finished hold. Confirmation and Face ID stay on Trio's existing path.
+        private func enactHeldTreatment() {
+            guard canHoldToDeliver else { return }
+            if bolusWarning.shouldConfirm {
+                showConfirmDialogForBolusing = true
+            } else {
+                deliveryRequested = true
+                state.invokeTreatmentsTask()
+            }
+        }
+
+        private var holdButtonColor: Color {
+            if limitExceeded {
+                return Color(.systemRed)
+            }
+            if !canHoldToDeliver {
+                return Color(.systemGray)
+            }
+            return Color(.systemBlue)
         }
 
         /// Card-style in-progress visualizer matching Home's `bolusView` look:
@@ -777,7 +968,7 @@ extension Treatments {
             .clipShape(RoundedRectangle(cornerRadius: 15))
         }
 
-        private var taskButtonLabel: some View {
+        private var holdButtonTitle: Text {
             if pumpBolusLimitExceeded {
                 return Text("Max Bolus of \(state.maxBolus.formatted(.insulin)) U Exceeded")
             } else if externalBolusLimitExceeded {
@@ -790,36 +981,34 @@ extension Treatments {
                 return Text("Max Protein of \(state.maxProtein.description) g Exceeded")
             }
 
-            let hasInsulin = state.amount > 0
-            let hasCarbs = state.carbs > 0
-            let hasFatOrProtein = state.fat > 0 || state.protein > 0
-            let bolusString = state.externalInsulin ? String(localized: "External Insulin") : String(localized: "Enact Bolus")
+            let insulinText = bolusProgressFormatter.string(from: state.amount as NSNumber)
+                ?? state.amount.formatted(.insulin)
+            let carbText = mealFormatter.string(from: state.carbs as NSNumber) ?? "\(state.carbs)"
 
-            // Note: when a pump bolus is in progress, the row is rendered by `bolusInProgressView`
-            // (Home-style card), so this label's in-progress branch is intentionally absent.
-
-            switch (hasInsulin, hasCarbs, hasFatOrProtein) {
-            case (true, true, true):
-                return Text("Log Meal and \(bolusString)")
-            case (true, true, false):
-                return Text("Log Carbs and \(bolusString)")
-            case (true, false, true):
-                return Text("Log FPU and \(bolusString)")
-            case (true, false, false):
-                return Text(state.externalInsulin ? String(localized: "Log External Insulin") : String(localized: "Enact Bolus"))
-            case (false, true, true):
-                return Text("Log Meal")
-            case (false, true, false):
-                return Text("Log Carbs")
-            case (false, false, true):
-                return Text("Log FPU")
-            default:
-                return Text(
-                    state.mealTimeReminderMinutes > 0
-                        ? String(localized: "Start Meal-Time Reminder")
-                        : String(localized: "Continue Without Treatment")
-                )
+            if state.amount > 0, state.carbs > 0 {
+                return Text("Hold to Deliver • \(insulinText) U • \(carbText) g")
             }
+            if state.amount > 0 {
+                return Text("Hold to Deliver • \(insulinText) U")
+            }
+            if state.carbs > 0 {
+                return Text("Hold to Save • \(carbText) g")
+            }
+            if state.fat > 0 || state.protein > 0 {
+                return Text("Hold to Save Meal")
+            }
+            if state.mealTimeReminderMinutes > 0 {
+                return Text("Hold to Start Reminder")
+            }
+            return Text("Hold to Deliver")
+        }
+
+        private var hasActionableTreatment: Bool {
+            state.amount > 0 || state.carbs > 0 || state.fat > 0 || state.protein > 0 || state.mealTimeReminderMinutes > 0
+        }
+
+        private var canHoldToDeliver: Bool {
+            hasActionableTreatment && !disableTaskButton && !showConfirmDialogForBolusing && !deliveryRequested
         }
 
         private var pumpBolusLimitExceeded: Bool {
