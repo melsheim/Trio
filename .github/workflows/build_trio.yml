@@ -249,7 +249,18 @@ jobs:
         (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
     steps:
       - name: Select Xcode version
+        if: runner.environment != 'self-hosted'
         run: "sudo xcode-select --switch /Applications/Xcode_27.0.app/Contents/Developer"
+
+      # Self-hosted Mac (no sudo): use the installed Xcode directly and put Homebrew Ruby,
+      # Bundler, and Fastlane on PATH. GitHub-hosted runners skip this step.
+      - name: Prepare self-hosted Mac runner
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" >> "$GITHUB_ENV"
+          echo "/opt/homebrew/opt/ruby/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/lib/ruby/gems/4.0.0/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
       
       - name: Checkout Repo for building
         uses: actions/checkout@v5
@@ -319,6 +330,7 @@ jobs:
 
       # Sync the GitHub runner clock with the Windows time server (workaround as suggested in https://github.com/actions/runner/issues/2996)
       - name: Sync clock
+        if: runner.environment != 'self-hosted'
         run: sudo sntp -sS time.windows.com
 
       - name: Nuke certificates (FORCE_NUKE_CERTS)
