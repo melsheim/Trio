@@ -1,8 +1,7 @@
 name: 4. Build Trio
 run-name: Build Trio (${{ github.ref_name }})
 on:
-  # No schedule: GitHub disables scheduled build workflows in forks. Start by hand.
-  # workflow_call and run_type "weekly" are kept for a future scheduled caller.
+  # weekly_build.yml dispatches this workflow for a full weekly build.
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -14,7 +13,7 @@ on:
 env:
   GH_PAT: ${{ secrets.GH_PAT }}
   UPSTREAM_REPO: nightscout/Trio
-  UPSTREAM_BRANCH: ${{ github.ref_name }} # branch on upstream repository to sync from (replace with specific branch name if needed)
+  UPSTREAM_BRANCH: dev
   TARGET_BRANCH: ${{ github.ref_name }} # target branch on fork to be kept in sync
 
 jobs:
@@ -147,39 +146,59 @@ jobs:
         uses: actions/checkout@v5
         with:
           token: ${{ secrets.GH_PAT }}
+          fetch-depth: 0
 
-      # This syncs any target branch to upstream branch of the same name
       - name: Sync upstream changes
-        if: | # do not run the upstream sync action on the upstream repository
+        if: |
           steps.workflow-permission.outputs.has_permission == 'true' &&
           vars.SCHEDULED_SYNC != 'false' && github.repository_owner != 'nightscout'
         id: sync
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4.2
-        with:
-          target_sync_branch: ${{ env.TARGET_BRANCH }}
-          shallow_since: 6 months ago
-          target_repo_token: ${{ secrets.GH_PAT }}
-          upstream_sync_branch: ${{ env.UPSTREAM_BRANCH }}
-          upstream_sync_repo: ${{ env.UPSTREAM_REPO }}
-
-      # Display a sample message based on the sync output var 'has_new_commits'
-      - name: New commits found
-        if: |
-          steps.workflow-permission.outputs.has_permission == 'true' &&
-          vars.SCHEDULED_SYNC != 'false' && steps.sync.outputs.has_new_commits == 'true'
-        run: echo "New commits were found to sync."
-
-      - name: No new commits
-        if: |
-          steps.workflow-permission.outputs.has_permission == 'true' &&
-          vars.SCHEDULED_SYNC != 'false' && steps.sync.outputs.has_new_commits == 'false'
-        run: echo "There were no new commits."
-
-      - name: Show value of 'has_new_commits'
-        if: steps.workflow-permission.outputs.has_permission == 'true' && vars.SCHEDULED_SYNC != 'false'
+        shell: bash
         run: |
-          echo ${{ steps.sync.outputs.has_new_commits }}
-          echo "NEW_COMMITS=${{ steps.sync.outputs.has_new_commits }}" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/$UPSTREAM_BRANCH" ]]; then
+            echo "Skipping upstream sync for $GITHUB_REF. Only dev syncs with upstream."
+            exit 0
+          fi
+
+          if ! git fetch --no-tags "https://github.com/$UPSTREAM_REPO.git" "refs/heads/$UPSTREAM_BRANCH"; then
+            echo "::error::Failed to fetch $UPSTREAM_REPO/$UPSTREAM_BRANCH. Sync stopped."
+            exit 1
+          fi
+          echo "Fork and upstream commits, respectively:"
+          git rev-parse HEAD FETCH_HEAD
+          count=$(git rev-list --count HEAD..FETCH_HEAD)
+          if [[ "$count" == 0 ]]; then
+            echo "dev already contains $UPSTREAM_REPO/$UPSTREAM_BRANCH."
+            echo "has_new_commits=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git merge --no-ff --no-commit FETCH_HEAD; then
+            echo "::error::Upstream merge failed. No changes pushed. Conflicting files (if any):"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+
+          # Even a clean merge must preserve the Mac mini setup and both sudo guards.
+          ruby -ryaml <<'RUBY'
+          def mac_setup(yaml)
+            build = YAML.safe_load(yaml).fetch('jobs').fetch('build')
+            steps = build.fetch('steps').to_h { |step| [step['name'], step] }
+            [build['runs-on'], steps['Prepare self-hosted Mac runner'],
+             steps.dig('Select Xcode version', 'if'), steps.dig('Sync clock', 'if')]
+          end
+          path = '.github/workflows/build_trio.yml'
+          unless mac_setup(File.read(path)) == mac_setup(`git show HEAD:#{path}`)
+            abort '::error::Upstream changed the Mac mini runner configuration. Review before syncing.'
+          end
+          RUBY
+
+          git commit -m "Merge $UPSTREAM_REPO/$UPSTREAM_BRANCH into dev"
+          git push origin HEAD:refs/heads/dev
+          echo "has_new_commits=true" >> "$GITHUB_OUTPUT"
 
       - name: Show scheduled build configuration message
         if: steps.workflow-permission.outputs.has_permission != 'true'
@@ -250,7 +269,7 @@ jobs:
     steps:
       - name: Select Xcode version
         if: runner.environment != 'self-hosted'
-        run: "sudo xcode-select --switch /Applications/Xcode_27.0.app/Contents/Developer"
+        run: "sudo xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer"
 
       # Self-hosted Mac (no sudo): use the installed Xcode directly and put Homebrew Ruby,
       # Bundler, and Fastlane on PATH. GitHub-hosted runners skip this step.
