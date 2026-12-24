@@ -66,7 +66,9 @@ extension Treatments {
         }
 
         private var bolusProgressFormatter: NumberFormatter {
-            let fractionDigits: Int = switch state.settingsManager.preferences.bolusIncrement {
+            // settingsManager is injected in .onAppear; never force-unwrap it during the first render.
+            let bolusIncrement = state.settingsManager?.preferences.bolusIncrement ?? 0.1
+            let fractionDigits: Int = switch bolusIncrement {
             case 0.1: 1
             case 0.025: 3
             default: 2
@@ -78,7 +80,7 @@ extension Treatments {
             formatter.maximumFractionDigits = fractionDigits
             formatter.minimumFractionDigits = fractionDigits
             formatter.allowsFloats = true
-            formatter.roundingIncrement = Double(state.settingsManager.preferences.bolusIncrement) as NSNumber
+            formatter.roundingIncrement = Double(bolusIncrement) as NSNumber
             return formatter
         }
 
@@ -981,8 +983,7 @@ extension Treatments {
                 return Text("Max Protein of \(state.maxProtein.description) g Exceeded")
             }
 
-            let insulinText = bolusProgressFormatter.string(from: state.amount as NSNumber)
-                ?? state.amount.formatted(.insulin)
+            let insulinText = state.amount.formatted(.insulin)
             let carbText = mealFormatter.string(from: state.carbs as NSNumber) ?? "\(state.carbs)"
 
             if state.amount > 0, state.carbs > 0 {
