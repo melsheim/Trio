@@ -52,6 +52,7 @@ extension Treatments {
         private enum Config {
             static let dividerHeight: CGFloat = 2
             static let spacing: CGFloat = 3
+            static let keyboardToolbarClearance: CGFloat = 58
         }
 
         @Environment(\.colorScheme) var colorScheme
@@ -726,7 +727,7 @@ extension Treatments {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
-                .padding(.bottom, 8)
+                .padding(.bottom, isKeyboardVisible ? Config.keyboardToolbarClearance : 8)
             }
             .background {
                 appState.trioBackgroundColor(for: colorScheme)
