@@ -250,7 +250,7 @@ jobs:
     steps:
       - name: Select Xcode version
         if: runner.environment != 'self-hosted'
-        run: "sudo xcode-select --switch /Applications/Xcode_27.0.app/Contents/Developer"
+        run: "sudo xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer"
 
       # Self-hosted Mac (no sudo): use the installed Xcode directly and put Homebrew Ruby,
       # Bundler, and Fastlane on PATH. GitHub-hosted runners skip this step.
